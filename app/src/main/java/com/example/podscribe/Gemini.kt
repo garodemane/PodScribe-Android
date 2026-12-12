@@ -42,6 +42,9 @@ object Gemini {
         "m4a", "mp4" -> "audio/mp4"; "aac" -> "audio/aac"; "ogg" -> "audio/ogg"; "wav" -> "audio/wav"; else -> "audio/mpeg"
     }
 
+    private fun isTranscriptionModel(id: String) =
+        id.startsWith("gemini-3.5-transcribe") || id.startsWith("gemini-transcribe-")
+
     suspend fun listModels(key: String): List<String> = withContext(Dispatchers.IO) {
         val out = ArrayList<String>()
         var token = ""
@@ -100,6 +103,11 @@ object Gemini {
 
     suspend fun transcribe(key: String, model: String, uri: String, mime: String, lang: String, statusId: String): List<Seg> {
         val id = model.trim().removePrefix("models/")
+        if (isTranscriptionModel(id)) {
+            val text = transcribePlainText(key, id, uri, mime, statusId)
+            if (text.isBlank()) return emptyList()
+            return structureTranscript(key, id, text, lang, statusId)
+        }
         val prompt = "Transcribe every spoken word in this audio clip verbatim, including speech at the beginning and end. Do not summarize or skip any sentence. " +
             "Group consecutive speech into segments of about 15 to 25 seconds, with accurate timestamps, to keep the response concise. " +
             "For each segment give: start and end in seconds from the beginning of THIS CLIP, " +
@@ -112,8 +120,8 @@ object Gemini {
         val generationConfig = JSONObject().put("responseMimeType", "application/json")
             .put("responseSchema", schema).put("temperature", 0)
         if (id.startsWith("gemini-3")) {
-            // Gemini 3.6 Flash supports `minimal`; it has lower latency for
-            // transcription than `low`, while newer 3.x variants only accept low.
+            // Gemini 3.6 Flash supports `minimal`; some other 3.x variants
+            // reject thinkingConfig, so retry without it when the API says so.
             val thinkingLevel = if (id.startsWith("gemini-3.6") || id.startsWith("gemini-3.5") || id == "gemini-3-flash-preview") "minimal" else "low"
             generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel))
         }
@@ -122,12 +130,35 @@ object Gemini {
                 .put(JSONObject().put("fileData", JSONObject().put("mimeType", mime).put("fileUri", uri)))
                 .put(JSONObject().put("text", prompt)))))
             .put("generationConfig", generationConfig)
-        val req = Request.Builder().url("$BASE/v1beta/models/$id:generateContent?key=$key").post(body.toString().toRequestBody(JSON)).build()
         Transcriber.setExternalStatus(statusId, "Waiting for Gemini response…")
-        val payload = generationHttp.newCall(req).execute().use {
+        val url = "$BASE/v1beta/models/$id:generateContent?key=$key"
+        fun requestPayload(): JSONObject = generationHttp.newCall(
+            Request.Builder().url(url).post(body.toString().toRequestBody(JSON)).build()
+        ).execute().use {
             val b = it.body?.string() ?: ""
             if (!it.isSuccessful) throw apiError("generateContent", it.code, b)
             JSONObject(b)
+        }
+        val payload = try {
+            requestPayload()
+        } catch (e: ApiException) {
+            if (e.statusCode != 400) throw e
+            val message = e.message.orEmpty()
+            when {
+                message.contains("Thinking level is not supported", ignoreCase = true) -> {
+                    generationConfig.remove("thinkingConfig")
+                    requestPayload()
+                }
+                message.contains("JSON mode is not enabled", ignoreCase = true) ||
+                    message.contains("responseMimeType", ignoreCase = true) -> {
+                    // Some transcription models only support text output. Keep the
+                    // schema as prompt guidance, then parse the returned JSON array.
+                    generationConfig.remove("responseMimeType")
+                    generationConfig.remove("responseSchema")
+                    requestPayload()
+                }
+                else -> throw e
+            }
         }
         val candidate = payload.optJSONArray("candidates")?.optJSONObject(0)
             ?: throw IncompleteResponse("Gemini returned no transcription candidate; splitting the audio chunk")
@@ -150,6 +181,82 @@ object Gemini {
             parsed
         } catch (e: Exception) {
             throw IncompleteResponse("Gemini returned invalid subtitle segments; splitting the audio chunk", e)
+        }
+    }
+
+    /** Dedicated Transcribe models only receive an audio transcription prompt: no JSON mode or thinking fields. */
+    private suspend fun transcribePlainText(key: String, id: String, uri: String, mime: String, statusId: String): String {
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray()
+            .put(JSONObject().put("fileData", JSONObject().put("mimeType", mime).put("fileUri", uri)))
+            .put(JSONObject().put("text", "Transcribe all spoken words in this audio verbatim. Return only the transcript, without timestamps, labels, or commentary.")))))
+        Transcriber.setExternalStatus(statusId, "Transcribing audio with Gemini…")
+        val request = Request.Builder().url("$BASE/v1beta/models/$id:generateContent?key=$key")
+            .post(body.toString().toRequestBody(JSON)).build()
+        val payload = generationHttp.newCall(request).execute().use {
+            val response = it.body?.string().orEmpty()
+            if (!it.isSuccessful) throw apiError("generateContent", it.code, response)
+            JSONObject(response)
+        }
+        val candidate = payload.optJSONArray("candidates")?.optJSONObject(0)
+            ?: throw IncompleteResponse("Gemini returned no transcript; splitting the audio chunk")
+        if (candidate.optString("finishReason") == "MAX_TOKENS")
+            throw IncompleteResponse("Gemini cut off the transcript; splitting the audio chunk")
+        return candidate.optJSONObject("content")?.optJSONArray("parts")?.let { parts ->
+            (0 until parts.length()).mapNotNull { parts.optJSONObject(it) }
+                .filterNot { it.optBoolean("thought", false) }
+                .mapNotNull { it.optString("text").takeIf(String::isNotBlank) }
+                .joinToString("\n")
+        }.orEmpty().trim().ifBlank {
+            throw IncompleteResponse("Gemini returned an empty transcript; splitting the audio chunk")
+        }
+    }
+
+    /** Convert a plain transcript to the app's timed bilingual segments with a general Gemini model. */
+    private suspend fun structureTranscript(key: String, sourceModel: String, transcript: String, lang: String, statusId: String): List<Seg> {
+        val structuringModel = when {
+            sourceModel.startsWith("gemini-3.5-transcribe") -> "gemini-3.5-flash"
+            else -> "gemini-3.8-flash"
+        }
+        val prompt = "Split this transcript into consecutive speech segments of about 15 to 25 seconds. " +
+            "Estimate each segment's start and end in seconds from the beginning of the audio clip, preserving order and covering all speech. " +
+            "For every segment provide the exact original wording and a natural translation into $lang. " +
+            "Return only a JSON array with objects containing numeric start and end, and string text and translation.\n\nTranscript:\n$transcript"
+        val schema = JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "OBJECT")
+            .put("properties", JSONObject().put("start", JSONObject().put("type", "NUMBER"))
+                .put("end", JSONObject().put("type", "NUMBER"))
+                .put("text", JSONObject().put("type", "STRING"))
+                .put("translation", JSONObject().put("type", "STRING")))
+            .put("required", JSONArray(listOf("start", "end", "text", "translation"))))
+        val config = JSONObject().put("responseMimeType", "application/json").put("responseSchema", schema).put("temperature", 0)
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+            .put("generationConfig", config)
+        Transcriber.setExternalStatus(statusId, "Translating and timing transcript…")
+        val request = Request.Builder().url("$BASE/v1beta/models/$structuringModel:generateContent?key=$key")
+            .post(body.toString().toRequestBody(JSON)).build()
+        val payload = generationHttp.newCall(request).execute().use {
+            val response = it.body?.string().orEmpty()
+            if (!it.isSuccessful) throw apiError("transcript formatting", it.code, response)
+            JSONObject(response)
+        }
+        val parts = payload.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+            ?: throw IncompleteResponse("Gemini returned no timed transcript; splitting the audio chunk")
+        val json = (0 until parts.length()).mapNotNull { parts.optJSONObject(it) }
+            .filterNot { it.optBoolean("thought", false) }
+            .mapNotNull { it.optString("text").takeIf(String::isNotBlank) }
+            .firstOrNull { runCatching { JSONArray(it); true }.getOrDefault(false) }
+            ?: throw IncompleteResponse("Gemini returned invalid timed transcript; splitting the audio chunk")
+        return try {
+            JSONArray(json).objs().map { row ->
+                Seg((row.getDouble("start") * 1000).toLong(), (row.getDouble("end") * 1000).toLong(),
+                    row.getString("text").trim(), row.optString("translation").trim())
+            }.also { rows ->
+                if (rows.any { it.text.isBlank() || it.endMs <= it.startMs })
+                    throw IncompleteResponse("Gemini returned invalid transcript segments; splitting the audio chunk")
+            }
+        } catch (e: IncompleteResponse) {
+            throw e
+        } catch (e: Exception) {
+            throw IncompleteResponse("Gemini returned invalid transcript segments; splitting the audio chunk", e)
         }
     }
 }
