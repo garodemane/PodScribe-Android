@@ -22,8 +22,8 @@ object Gemini {
     private const val BASE = "https://generativelanguage.googleapis.com"
     private val JSON = "application/json".toMediaType()
     private val generationHttp = Repo.http.newBuilder()
-        .callTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .callTimeout(180, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .build()
     private val uploadHttp = Repo.http.newBuilder()
         .callTimeout(150, TimeUnit.SECONDS)
@@ -368,10 +368,11 @@ object Transcriber {
                     continue
                 }
                 val temporary = e.statusCode == 429 || e.statusCode in 500..599
-                // HTTP 503 is Gemini's transient capacity error. Keep the uploaded
-                // audio URI and retry with backoff instead of ending the whole job
-                // after the two short retries used for other transient errors.
-                val maxRetries = if (e.statusCode == 503) 6 else 2
+                // Retry a 503 twice with the uploaded audio URI. If it persists,
+                // processRange splits the range instead of resending the same
+                // large clip again: near 20 minutes this model answers 503
+                // deterministically, so more identical retries never succeed.
+                val maxRetries = 2
                 if (temporary && retries < maxRetries) {
                     retries++
                     val waitMs = if (e.statusCode == 503)
@@ -441,6 +442,16 @@ object Transcriber {
                 val left = processRange(id, source, from, mid, duration, keys, model, lang)
                 if (id in pauseRequested) throw PauseRequestedException()
                 left + processRange(id, source, mid, to, duration, keys, model, lang)
+            } catch (e: Gemini.ApiException) {
+                // A persistent 503 on a long clip is size-related capacity
+                // rejection, not a momentary blip. Halve the range and send
+                // smaller clips instead of failing the whole episode.
+                if (e.statusCode != 503 || to - from <= 60) throw e
+                st(id, "Gemini is busy (HTTP 503); splitting this audio section…")
+                val mid = from + (to - from) / 2
+                val left = processRange(id, source, from, mid, duration, keys, model, lang)
+                if (id in pauseRequested) throw PauseRequestedException()
+                left + processRange(id, source, mid, to, duration, keys, model, lang)
             }
         } finally { chunk.delete() }
     }
@@ -472,15 +483,20 @@ object Transcriber {
                 segs.value = segs.value + (id to all.toList())
             }
             val versionKey = "gemini-transcript-config-${md5(id)}"
-            val configStamp = "v7|$model|$lang|1200s+12s"
+            val configStamp = "v8|$model|$lang|900s+12s"
             val configChanged = Repo.prefs.getString(versionKey, null) != configStamp
             if (configChanged) {
-                // Replay saved audio once after transcript handling changes so old
-                // completed ranges can recover words lost by earlier responses.
-                Repo.setTranscriptionProgress(id, 0)
+                // Only the chunk size changed. Keep the saved progress, which
+                // is stored in seconds, so completed ranges are not replayed
+                // and an episode stuck on a 503 chunk resumes from that point
+                // with the smaller chunk size.
                 Repo.prefs.edit().putString(versionKey, configStamp).apply()
             }
-            val chunkSeconds = 1200
+            // 900s core plus 12s overlap on each side keeps clips at 924s.
+            // The previous 1200s core produced 1224s clips, which
+            // gemini-transcribe-1 rejects with HTTP 503 on generateContent,
+            // while clips up to about 20 minutes succeed.
+            val chunkSeconds = 900
             var from = Repo.transcriptionProgress(id)
             if (!configChanged && from == 0 && all.isNotEmpty()) {
                 val lastEndSec = (all.maxOf { it.endMs } / 1000).toInt()

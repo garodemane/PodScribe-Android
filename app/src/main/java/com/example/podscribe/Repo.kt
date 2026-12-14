@@ -438,5 +438,11 @@ object Repo {
     var tsSize: Int get() = prefs.getInt("tsize", 20); set(v) { prefs.edit().putInt("tsize", v).apply() }
     var tsMode: Int get() = prefs.getInt("tmode", 2); set(v) { prefs.edit().putInt("tmode", v).apply() }
     var transcriptAutoFollow: Boolean get() = prefs.getBoolean("transcriptAutoFollow", true); set(v) { prefs.edit().putBoolean("transcriptAutoFollow", v).apply() }
+    // Reading position per transcript version, kept in prefs so it survives
+    // leaving the screen and restarting the app.
+    fun transcriptScroll(id: String) = prefs.getInt("transcript-scroll-${md5(id)}", 0)
+    fun setTranscriptScroll(id: String, pixels: Int) {
+        prefs.edit().putInt("transcript-scroll-${md5(id)}", pixels.coerceAtLeast(0)).apply()
+    }
     fun keys() = keysText.lines().map { it.trim() }.filter { it.isNotEmpty() }
 }

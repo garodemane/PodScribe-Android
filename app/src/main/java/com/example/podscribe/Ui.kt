@@ -69,6 +69,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -872,6 +874,31 @@ fun TranscriptPanel(vm: AppVM, ep: Episode, modifier: Modifier) {
         }
     }
     val transcriptScroll = rememberScrollState()
+    // Restore the saved reading position once this transcript has loaded,
+    // then keep saving it (debounced, plus once more when leaving) so the
+    // position survives navigation and app restarts. Saving is gated on the
+    // restore having happened, otherwise the initial 0 would overwrite the
+    // saved position before the segments arrive.
+    var scrollRestoredFor by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(transcriptId, displaySegs.isNotEmpty()) {
+        if (displaySegs.isNotEmpty() && scrollRestoredFor != transcriptId) {
+            val saved = Repo.transcriptScroll(transcriptId)
+            if (saved > 0) transcriptScroll.scrollTo(saved)
+            scrollRestoredFor = transcriptId
+        }
+    }
+    LaunchedEffect(transcriptId) {
+        snapshotFlow { transcriptScroll.value }.collectLatest { pixels ->
+            delay(250)
+            if (scrollRestoredFor == transcriptId) Repo.setTranscriptScroll(transcriptId, pixels)
+        }
+    }
+    DisposableEffect(transcriptId) {
+        onDispose {
+            if (scrollRestoredFor == transcriptId)
+                Repo.setTranscriptScroll(transcriptId, transcriptScroll.value)
+        }
+    }
     var originalLayout by remember(transcriptId) { mutableStateOf<TextLayoutResult?>(null) }
     var translationLayout by remember(transcriptId) { mutableStateOf<TextLayoutResult?>(null) }
     var autoFollow by remember { mutableStateOf(Repo.transcriptAutoFollow) }

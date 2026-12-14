@@ -7,11 +7,14 @@ android {
     namespace = "com.example.podscribe"
     compileSdk = 36
     defaultConfig {
-        applicationId = "com.example.podscribe"
+        // -PappIdSuffix=.fixed builds a side-by-side copy that installs
+        // alongside an existing PodScribe signed with a different key.
+        applicationId = "com.example.podscribe" + (project.findProperty("appIdSuffix")?.toString() ?: "")
+        manifestPlaceholders["appLabel"] = project.findProperty("appLabel")?.toString() ?: "PodScribe"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 8
+        versionName = "1.3.4"
     }
     buildFeatures { compose = true }
     compileOptions {
